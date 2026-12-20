@@ -1,0 +1,407 @@
+# Restore the caller's startup directory before loading any user files.
+_updown_status="$?"
+_updown_dir="$ZDOTDIR"
+if (( ${+UPDOWN_ZDOTDIR} )); then
+    export ZDOTDIR="$UPDOWN_ZDOTDIR"
+    unset UPDOWN_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+
+# Define these before loading aliases. Only PS1 starts a new command; a
+# continuation prompt and any redraws still belong to the same block.
+_updown_preexec() {
+    # Zsh runs preexec before entering the toplevel command. A plugin
+    # forwarding its arguments to the hooks isn't starting a new command.
+    case "$#:$ZSH_EVAL_CONTEXT:$_updown_state" in
+        0:*|1:shfunc:marked|1:shfunc:idle|3:shfunc:marked) ;;
+        3:shfunc:idle)
+            # A theme may have replaced only precmd. Don't send a C
+            # without a prompt or a hook to close the command.
+            [[ ${precmd_functions[-1]-} == _updown_prompt || -n ${precmd_functions[(r)_updown_prompt]-} ||
+               ( ${(t)precmd_functions-} == *readonly* && ${+functions[precmd]} == 1 ) ]] || return 0 ;;
+        [13]:shfunc:*)
+            # The last command removed our precmd before it could restore
+            # PROMPT_EOL_MARK. Retire it before the next hooks or command.
+            _updown_finish late
+            return 0 ;;
+        *) return 0 ;;
+    esac
+    # Even assigning the original value exports PS1 under ALL_EXPORT.
+    [[ -o allexport ]] && builtin setopt localoptions noallexport
+    # The cache survives restoration, but our ownership of PS1 does not.
+    # In particular, preexec can follow an earlier zshaddhistory restore.
+    if [[ $_updown_state == marked && ${(t)PS1-}${(t)PROMPT-}${(t)prompt-} != *readonly* ]]; then
+        if [[ ${PS1-} == "$_updown_marked" ]]; then
+            PS1="$_updown_original"
+        elif [[ ${PS1-} == *$'\e]133;'* ]]; then
+            builtin emulate -L zsh
+            if [[ $PS1 == *"$_updown_start"*"$_updown_end"* ]]; then
+                # Widgets may edit inside our pair or add a prefix/suffix.
+                # The body can have its own B, so take the last delimiter.
+                builtin local body=${PS1#*"$_updown_start"}
+                body=${body%"$_updown_end"*}
+                if [[ $_updown_quoted == 1 ]]; then body=${(Q)body}; fi
+                PS1=${PS1%%"$_updown_start"*}$body${PS1##*"$_updown_end"}
+            elif ! _updown_native_prompt "$PS1"; then
+                # A replacement theme's complete pair belongs to it, even
+                # if it happens to use one of the same delimiters.
+                PS1=${PS1/"$_updown_start"/}
+                PS1=${PS1/"$_updown_end"/}
+            fi
+        fi
+    fi
+    # Only preexec has three arguments. zshaddhistory passes one line,
+    # including on blank input and syntax errors. It must return success
+    # without announcing a command or changing the user's history policy.
+    if (( $# != 3 )); then
+        if [[ $_updown_state == marked ]]; then builtin typeset -g _updown_state=idle; fi
+        return 0
+    fi
+    builtin syswrite -o "$_updown_fd" $'\e]133;C\a' || return
+    builtin typeset -g _updown_state=running
+    # A widget can still add a later hook after precmd. Don't expose the
+    # temporary mark to that hook, even for this one command.
+    if [[ $_updown_inline == 1 && ${preexec_functions[-1]-} == _updown_preexec &&
+          -o promptsp && -o promptcr && ${precmd_functions[(r)*]-} == _updown_finish &&
+          ${(t)functions-} == *special* && ${+functions[precmd]} == 0 && $3 != *PROMPT_EOL_MARK* ]]; then _updown_arm; fi
+}
+
+# Src/utils.c:preprompt writes the mark and padding before precmd, always
+# with percent expansion. Arm after user preexec hooks so they still see
+# the real mark. A named or prepended precmd can change the options before
+# we know whether D went out. (r)* finds the first hook under either array
+# indexing convention. $3 is the full alias-expanded command, unlike $1.
+_updown_arm() {
+    if [[ $_updown_state == running &&
+          ( ( $# == 0 && $_updown_inline == 1 ) ||
+            ( $# == 3 && $ZSH_EVAL_CONTEXT == shfunc && ${preexec_functions[-1]-} == _updown_arm &&
+              -o promptsp && -o promptcr && ${precmd_functions[(r)*]-} == _updown_finish &&
+              ${(t)functions-} == *special* && ${+functions[precmd]} == 0 && $3 != *PROMPT_EOL_MARK* ) ) ]]; then
+        [[ -o allexport ]] && builtin setopt localoptions noallexport
+        case "${(t)PROMPT_EOL_MARK-}" in
+            '')
+                builtin typeset -g PROMPT_EOL_MARK="$_updown_eol%B%S%#%s%b" _updown_state=default_eol ;;
+            scalar)
+                builtin typeset -g PROMPT_EOL_MARK="$_updown_eol$PROMPT_EOL_MARK" _updown_state=custom_eol ;;
+        esac
+    fi
+}
+
+# Match the same primary starts and input boundaries as the terminal. An
+# embedded right, continuation or secondary prompt cannot start a block.
+_updown_native_prompt() {
+    builtin emulate -L zsh
+    builtin local rest="$1" flags
+    while [[ $rest == *$'\e]133;'[ANP]*$'\e]133;'[BI][$';\a\e']* ]]; do
+        rest=${rest#*$'\e]133;'[ANP]}
+        [[ $rest == [$';\a\e']* ]] || continue
+        # Ghostty reads the first k= option and defaults to initial.
+        flags=${rest%%[$'\a\e']*}
+        flags=${flags#*';k='}
+        [[ "$flags;" != [crs]';'* ]] && return 0
+    done
+    return 1
+}
+
+_updown_prompt() {
+    # A theme may have kept the final prompt hook but replaced the first
+    # one. Forward the unmodified status through the same context checks as
+    # named precmd: a widget replay during vared must not end its command.
+    case $_updown_state in
+        idle|marked) ;;
+        *) _updown_finish precmd; [[ $_updown_state == idle ]] || return 0 ;;
+    esac
+    # Themes can replace just the preexec array. Without a hook to strip
+    # our markers, the edited PS1 would be visible inside every command.
+    # A locked array uses the named preexec installed below instead.
+    if [[ ${preexec_functions[1]-} != _updown_preexec &&
+          -z ${preexec_functions[(r)_updown_preexec]-} &&
+          ( ${(t)preexec_functions-} != *readonly* || ${+functions[preexec]} == 0 ) ]]; then
+        return 0
+    fi
+    # Reconcile deferred plugins here, before zsh snapshots preexec. Waiting
+    # until preexec would put the partial-line indicator inside the output
+    # of the first command. Don't add a hook when we can't arm, or restore
+    # one removed by the user: doshfunc copies the whole paste per hook.
+    if [[ $_updown_inline == 0 &&
+          ( ( ${preexec_functions[-1]-} == _updown_arm && ${preexec_functions[-2]-} == _updown_preexec ) ||
+            ( ${preexec_functions[-1]-} == _updown_preexec && -n ${preexec_functions[(r)_updown_arm]-} ) ) &&
+          ${(t)preexec_functions-} != *readonly* ]]; then
+        # A one-shot plugin left us last again. Drop the extra dispatch
+        # rather than copying every subsequent command for an empty gap.
+        builtin emulate -L zsh
+        preexec_functions=("${(@)preexec_functions:#_updown_arm}")
+        _updown_inline=1
+    elif [[ ${preexec_functions[-1]-} != _updown_preexec && ${preexec_functions[-1]-} != _updown_arm &&
+          ${(t)preexec_functions-} != *readonly* &&
+          ( $_updown_inline == 1 || -n ${preexec_functions[(r)_updown_arm]-} ) &&
+          ${precmd_functions[(r)*]-} == _updown_finish &&
+          ${(t)functions-} == *special* && ${+functions[precmd]} == 0 ]]; then
+        builtin emulate -L zsh
+        preexec_functions=("${(@)preexec_functions:#_updown_arm}" _updown_arm)
+        _updown_inline=0
+    fi
+    # A readonly ZDOTDIR forces installation before .zshrc, and lazy
+    # plugins can add named hooks, prepend array entries or add filters
+    # even later. Restore PS1 in hend before any of them see it, including
+    # on blank lines where precmd runs without an intervening preexec.
+    # Don't pay for an extra history dispatch otherwise, or reinsert a
+    # hook the user removed.
+    if [[ ( $_updown_history == 0 || ( ${zshaddhistory_functions[(r)*]-} != _updown_preexec &&
+            -n ${zshaddhistory_functions[(r)_updown_preexec]-} ) ) &&
+          ( -n ${zshaddhistory_functions[(r)*]-} || ${preexec_functions[(r)*]-} != _updown_preexec ||
+            ${precmd_functions[(r)*]-} != _updown_finish || ${(t)functions-} != *special* ||
+            ${+functions[preexec]} == 1 || ${+functions[precmd]} == 1 ) &&
+          ${(t)zshaddhistory_functions-} != *readonly* ]]; then
+        builtin emulate -L zsh
+        builtin typeset -ga zshaddhistory_functions
+        zshaddhistory_functions=(_updown_preexec "${(@)zshaddhistory_functions:#_updown_preexec}")
+        _updown_history=1
+    fi
+    if [[ ${precmd_functions[-1]-} == _updown_prompt ]]; then
+        # A cached format has already been checked for native OSC markers.
+        # Reuse it unexpanded so zsh still evaluates %?, substitutions and
+        # directory escapes on each redraw. Attributes can change separately.
+        if [[ -v PS1 && ( $PS1 == "$_updown_original" ||
+                          ( $_updown_state == marked && $PS1 == "$_updown_marked" ) ) ]]; then
+            # A nonempty original without a wrapper is a native pair.
+            [[ -z $_updown_marked && -n $_updown_original ]] && return 0
+            if [[ ( ( -o promptsubst && $_updown_subst == 1 ) ||
+                    ( ! -o promptsubst && $_updown_subst == 0 ) ) &&
+                  ( ( -o promptpercent && $_updown_marked == '%{'* ) ||
+                    ( ! -o promptpercent && $_updown_marked == $'\e'* ) ) &&
+                  ${(t)PS1-} != *-(readonly|upper|lower|left|right_*)* &&
+                  ${(t)PROMPT-}${(t)prompt-} != *readonly* ]]; then
+                # Only a widget replay can already have our decoration.
+                if [[ $_updown_state != marked || $PS1 != "$_updown_marked" ]]; then
+                    [[ -o allexport ]] && builtin setopt localoptions noallexport
+                    PS1="$_updown_marked"
+                    builtin typeset -g _updown_state=marked
+                fi
+                return 0
+            fi
+        fi
+    elif [[ ${1-} != precmd ]]; then
+        # Zsh dispatches a snapshot. A theme may have replaced the arrays
+        # (including the hook that restores PS1) before our turn. Only the
+        # named fallback runs without a registration in the live array.
+        builtin emulate -L zsh
+        (( ${precmd_functions[(I)_updown_prompt]} )) || return 0
+    fi
+    # Plain emulate (without -R) preserves the user's PROMPT_PERCENT option.
+    builtin emulate -L zsh
+    # Only a ZLE replay can still be editing our previous decoration. A
+    # fresh prompt may contain individual OSC markers of its own.
+    if [[ $_updown_state == marked ]]; then _updown_preexec; fi
+    if [[ ${PS1-${PROMPT-${prompt-}}} == *$'\e]133;'* ]] &&
+          _updown_native_prompt "${PS1-${PROMPT-${prompt-}}}"; then
+        _updown_original=${PS1-${PROMPT-${prompt-}}}
+        _updown_marked=''
+        return 0
+    fi
+    # PS1, PROMPT and prompt share storage but have independent attributes.
+    # ZLE reads the raw string, not the case-converted or width-limited
+    # expansion of $PS1. That expansion cannot round-trip a decoration.
+    # As with a readonly or unset prompt, mark the line without editing it.
+    if [[ ! -v PS1 || ${(t)PS1-} == *-(readonly|upper|lower|left|right_*)* ||
+          ${(t)PROMPT-}${(t)prompt-} == *readonly* ]]; then
+        if ! builtin zle; then builtin syswrite -o "$_updown_fd" $'\e]133;A\a'; fi
+        return
+    fi
+
+    _updown_original=$PS1
+    _updown_subst=0
+    [[ -o promptsubst ]] && _updown_subst=1
+    _updown_quoted=0
+    if [[ ! -o promptpercent ]]; then
+        _updown_start=$'\e]133;A\a'
+        _updown_end=$'\e]133;B\a'
+    else
+        _updown_start=$'%{\e]133;A\a%}'
+        _updown_end=$'%{\e]133;B\a%}'
+        # %<< ends truncation before B. Zsh consumes an optional signed
+        # width before reading the escape character. Pair a dangling % or
+        # %-2 with itself to display it literally rather than consume %<<.
+        # Mask complete %% and %2% escapes before isolating the suffix.
+        if [[ -o promptsubst && $PS1 == *['$`']* ]]; then
+            _updown_end='%<<'$_updown_end
+            # A literal separator already fences off %<<. Don't capture
+            # and rescan on each redraw unless a modifier like $x:s/a/b/
+            # could consume that last character as its delimiter.
+            if [[ $PS1 != *[[:blank:]] && ( $PS1 != *[:/\>] || $PS1 == *'$'*:*? ) ]]; then
+                # Capture the expansion once, without exporting a scalar
+                # under ALL_EXPORT. Zsh parses prompts as double-quoted
+                # strings (Src/lex.c:parsestrnoerr). Keep that same text
+                # editable by widgets, including literal $var references.
+                _updown_start+='${_updown_expanded[ps1]::='
+                _updown_end='}${(*)${${(*)_updown_expanded[ps1]//[%]-#[0-9]#%/x}##*[^%0-9-]}##[0-9-]#}'$_updown_end
+                if [[ $PS1 == *\"* || $PS1 == *\\* ]]; then
+                    # A quote or backslash can consume the enclosing quote.
+                    # Only these formats need quoting and a second parse.
+                    _updown_quoted=1
+                    _updown_start+='${(e):-'
+                    _updown_end='}'$_updown_end
+                else
+                    _updown_start+='"'
+                    _updown_end='"'$_updown_end
+                fi
+            fi
+        elif [[ $PS1 == *%* ]]; then
+            # With a static format, only an actual truncation opener
+            # needs fencing on every ZLE redraw.
+            if [[ $PS1 == *%*[\<\>\[]* ]]; then _updown_end='%<<'$_updown_end; fi
+            if [[ $PS1 == *[%0-9-] ]]; then
+                _updown_end=${(*)${${(*)PS1//[%]-#[0-9]#%/x}##*[^%0-9-]}##[0-9-]#}$_updown_end
+            fi
+        fi
+    fi
+    if (( _updown_quoted )); then
+        # Prompt substitution does not remove a history-quoting backslash.
+        builtin setopt nobanghist
+        _updown_marked=$_updown_start${(qqq)PS1}$_updown_end
+    else
+        _updown_marked=$_updown_start$PS1$_updown_end
+    fi
+    PS1=$_updown_marked
+    _updown_state=marked
+    # Zsh snapshots the hook list before dispatch. A later hook can
+    # overwrite both markers this time, even after we move to the end.
+    # Keep a prompt boundary on the tty, but never insert one mid-edit.
+    if [[ ${precmd_functions[-1]-_updown_prompt} != _updown_prompt ]]; then
+        if [[ ${(t)precmd_functions} != *readonly* ]]; then
+            precmd_functions=("${(@)precmd_functions:#_updown_prompt}" _updown_prompt)
+        fi
+        if ! builtin zle; then builtin syswrite -o "$_updown_fd" $'\e]133;A\a'; fi
+    fi
+}
+
+_updown_finish() {
+    # Match without changing $?. Zsh calls precmd directly, outside the
+    # command. Our named hook adds one frame; a plugin replaying the hook
+    # array from preexec or a widget must not close the running command.
+    case "$_updown_state:${(t)WIDGET-}:${1-}:$ZSH_EVAL_CONTEXT" in
+        idle:*) return 0 ;;
+        # Blank lines and parse errors have no preexec to restore PS1.
+        marked:*) _updown_preexec; return 0 ;;
+        *:*special*) return 0 ;;
+        *::shfunc|*:precmd:shfunc:shfunc|*:late:shfunc:shfunc|*:exit:*) builtin local _updown_code="$?" ;;
+        *) return 0 ;;
+    esac
+    [[ -o allexport ]] && builtin setopt localoptions noallexport
+    if [[ $_updown_state != running && ${PROMPT_EOL_MARK-} == "$_updown_eol"* ]]; then
+        # Keep edits made by the command. Restore an unset mark only if
+        # the default we supplied is still intact.
+        if [[ ${(t)PROMPT_EOL_MARK} != *readonly* ]]; then
+            if [[ $_updown_state == default_eol && $PROMPT_EOL_MARK == "$_updown_eol%B%S%#%s%b" ]]; then
+                builtin unset PROMPT_EOL_MARK
+            else
+                builtin typeset -g PROMPT_EOL_MARK="${PROMPT_EOL_MARK#"$_updown_eol"}"
+            fi
+        fi
+        if [[ ${1-} != exit && -o promptsp && -o promptcr ]]; then _updown_code=''; fi
+    fi
+    builtin typeset -g _updown_state=idle
+    # No partial-line handling on exit, or if the command disabled it.
+    if [[ -n $_updown_code ]]; then
+        builtin syswrite -o "$_updown_fd" $'\e]133;D;'"$_updown_code"$'\a'
+    fi
+}
+
+_updown_exit() { _updown_finish exit; }
+
+# A readonly hook array leaves only zsh's named hook. Never replace one
+# supplied by the user. Without both ends we cannot safely decorate PS1.
+_updown_precmd() { _updown_finish precmd; _updown_prompt precmd; }
+
+# functions -c would also overwrite a disabled function. When the user
+# has unloaded either lookup table we cannot establish that a name is free.
+_updown_hook_free() {
+    [[ ${(t)functions-} == *special* && ${(t)dis_functions-} == *special* &&
+       ${+functions[$1]} == 0 && ${+dis_functions[$1]} == 0 ]]
+}
+
+_updown_install() {
+    builtin emulate -L zsh
+    if [[ ${(t)precmd_functions-} == *readonly* ]] && ! _updown_hook_free precmd; then return 0; fi
+    if [[ ${(t)preexec_functions-} == *readonly* ]] && ! _updown_hook_free preexec; then return 0; fi
+    # User commands can permanently redirect stdout and stderr. Keep markers
+    # on the controlling terminal without passing another fd to programs.
+    builtin typeset -gi _updown_fd=0
+    builtin typeset -g _updown_state=idle
+    builtin zmodload -F zsh/system b:sysopen b:syswrite || return
+    builtin sysopen -o cloexec -wu _updown_fd -- /dev/tty || return
+    builtin typeset -g _updown_original='' _updown_marked='' _updown_start='' _updown_end=''
+    builtin typeset -gA _updown_expanded
+    builtin typeset -g _updown_quoted=0 _updown_subst=0 _updown_inline=0 _updown_history=0
+    builtin typeset -g _updown_eol=$'%{\e]133;D;%?\a%}'
+    if [[ ${(t)preexec_functions-} == *readonly* ]]; then
+        builtin functions -c _updown_preexec preexec
+    else
+        builtin typeset -ga preexec_functions
+        preexec_functions=(_updown_preexec "${preexec_functions[@]}")
+        _updown_inline=1
+    fi
+    if [[ ${(t)precmd_functions-} == *readonly* ]]; then
+        builtin functions -c _updown_precmd precmd
+    else
+        builtin typeset -ga precmd_functions
+        precmd_functions=(_updown_finish "${precmd_functions[@]}" _updown_prompt)
+    fi
+    if [[ ${(t)zshexit_functions-} == *readonly* ]]; then
+        if _updown_hook_free zshexit; then builtin functions -c _updown_exit zshexit; fi
+    else
+        builtin typeset -ga zshexit_functions
+        zshexit_functions=(_updown_exit "${zshexit_functions[@]}")
+    fi
+}
+
+# Reassigning a private ZDOTDIR under ALL_EXPORT would also change the
+# startup directory of every nested shell. Keep its existing export flag.
+_updown_set_dir() {
+    builtin emulate -L zsh
+    builtin typeset -g ZDOTDIR="$1"
+}
+
+# Even [[ can be aliased by .zshenv before the .zshrc wrapper is parsed.
+_updown_aliases_enabled() { [[ -o aliases ]] }
+
+# `always` restores $? but leaves pipestatus set by its last command.
+# Return the sourced file's status there too. Call in an AND-list to avoid
+# triggering ERR_EXIT or a second ZERR trap for a nonzero status.
+_updown_restore_status() {
+    builtin unset _updown_status
+    builtin return "$1"
+}
+
+{
+    if [[ ( -v ZDOTDIR || -v HOME ) &&
+          ( -r "${ZDOTDIR-$HOME}/.zshenv" || -r "${ZDOTDIR-$HOME}/.zshenv.zwc" ) ]]; then
+        # Both wrapper paths include a slash. Dot loads them directly, unlike
+        # source which also probes the current directory with access and stat.
+        # POSIX_BUILTINS treats -- as the filename. Neither path can be --.
+        _updown_restore_status "$_updown_status" && :
+        builtin . "${ZDOTDIR-$HOME}/.zshenv"
+    else
+        _updown_restore_status "$_updown_status" && :
+    fi
+} always {
+    _updown_status="$?"
+    # Keep the user's exit status even when .zshenv turns off further startup
+    # files. Otherwise run the global zshrc before our wrapper loads their rc.
+    # Src/init.c:run_init_scripts skips user rc files under PRIVILEGED,
+    # even with RCS set. Don't leave ZDOTDIR pointing at an unused wrapper.
+    # A readonly ZDOTDIR also requires installing while we still have control.
+    if [[ -o rcs && ! -o privileged && ${(t)ZDOTDIR-} != *readonly* ]]; then
+        if (( ${+ZDOTDIR} )); then
+            _updown_user_dir="$ZDOTDIR"
+        else
+            builtin unset _updown_user_dir
+        fi
+        _updown_set_dir "$_updown_dir"
+    else
+        _updown_install
+    fi
+    builtin unset _updown_dir
+    _updown_restore_status "$_updown_status" && :
+}

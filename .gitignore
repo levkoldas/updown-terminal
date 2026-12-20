@@ -1,0 +1,13 @@
+/.zig-cache/
+/zig-out/
+/zig-pkg/
+
+# Local editor state, environment overrides and crash dumps
+/.cache/
+/.idea/
+/.vscode/
+/.env
+/.env.*
+/core
+/core.[0-9]*
+*.swp

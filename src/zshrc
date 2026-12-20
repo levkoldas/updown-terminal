@@ -1,0 +1,28 @@
+# Parse the whole wrapper without .zshenv aliases, including aliases for
+# reserved words such as `if` and `always`. Restore them before reading user
+# code, along with the status left by the preceding startup file.
+_updown_status="$?"
+_updown_aliases=0
+'_updown_aliases_enabled' && 'builtin' 'unsetopt' 'aliases' && _updown_aliases=1
+{
+    if (( _updown_aliases )); then builtin setopt aliases; fi
+    builtin unset _updown_aliases
+    if (( ${+_updown_user_dir} )); then
+        _updown_set_dir "$_updown_user_dir"
+        builtin unset _updown_user_dir
+    else
+        builtin unset ZDOTDIR
+    fi
+
+    if [[ ( -v ZDOTDIR || -v HOME ) &&
+          ( -r "${ZDOTDIR-$HOME}/.zshrc" || -r "${ZDOTDIR-$HOME}/.zshrc.zwc" ) ]]; then
+        _updown_restore_status "$_updown_status" && :
+        builtin . "${ZDOTDIR-$HOME}/.zshrc"
+    else
+        builtin return "$_updown_status"
+    fi
+} always {
+    _updown_status="$?"
+    _updown_install
+    _updown_restore_status "$_updown_status" && :
+}

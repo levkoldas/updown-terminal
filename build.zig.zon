@@ -1,0 +1,21 @@
+.{
+    .name = .updown,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x2e4492396bd14f84,
+    .dependencies = .{
+        .vulkan = .{
+            .url = "git+https://github.com/Snektron/vulkan-zig.git#5fdcec267c5fdfdb7d3618d5db0475372b17d3d1",
+            .hash = "vulkan-0.0.0-r7Ytx_uJAwBcp9ZoGQHwEQ0OWIfSErGulcgjKI8lZRPS",
+        },
+        .vulkan_headers = .{
+            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers.git#ca4ece43971296ea761ab4d80425b2bdc142db71",
+            .hash = "N-V-__8AAPYfjALsVauDq4SqQUrPSJj-ugzy8o4c2YdPO15G",
+        },
+        .ghostty = .{
+            .url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC6pyWwE3CxH7xzVwS5nlqRIJPdlJDMjbbByB7orq",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "LICENSE", "src" },
+}
